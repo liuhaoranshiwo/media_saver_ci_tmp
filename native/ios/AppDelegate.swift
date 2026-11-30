@@ -891,7 +891,10 @@ public class LivePhotoSaverPlugin: NSObject, FlutterPlugin {
     let w = cg.width, h = cg.height
     if w < 80 || h < 80 { return path }
     // 超大图不做像素级修补：内存与耗时不可控，直接保存原图（宁可不修也不闪退）
-    if w * h > 30_000_000 { return path }
+    // 2026-11-30 实测：微博原图常见 4800x3200(15.4M) / 6528x4896(31.9M)，
+    // 旧的 30M 上限会把 32M 级原图整体跳过（等于"没修"，用户看到带水印原图）。
+    // 上限提到 48M（≈192MB RGBA 缓冲），覆盖微博全部常见原图尺寸。
+    if w * h > 48_000_000 { return path }
 
     let bpr = w * 4
     var buf = [UInt8](repeating: 0, count: bpr * h)
