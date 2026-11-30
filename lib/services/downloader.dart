@@ -67,6 +67,23 @@ class Downloader {
               lastError = HttpException('HTTP ${resp.statusCode}');
               continue variants;
             }
+            // 微博 os* 档缺失时会 302 到占位 GIF / 错误页（跟随后 200）：
+            // 必须按 Content-Type 识破"假成功"，否则占位图会被当成无水印原图存进相册。
+            // 2026-11-30 实测：/osoriginal/<pid>.jpg → 302 → images/default_s_bmiddle.gif
+            final ctype =
+                (resp.headers['content-type'] ?? '').toLowerCase().trim();
+            if (ctype.startsWith('text/') || ctype.contains('json')) {
+              AppLogger.log('dl',
+                  '候选#${urls.indexOf(url)} 非媒体响应($ctype)（换候选源）: $url');
+              lastError = HttpException('非媒体响应: $ctype');
+              continue outer;
+            }
+            if (item.ext != 'gif' && ctype.contains('image/gif')) {
+              AppLogger.log('dl',
+                  '候选#${urls.indexOf(url)} 占位 GIF（换候选源）: $url');
+              lastError = HttpException('占位图（CDN 兜底 GIF）');
+              continue outer;
+            }
             // 404/410 = 该源地址不存在（如旧图无 woriginal 档）→ 换下一候选源
             if (resp.statusCode == 404 || resp.statusCode == 410) {
               AppLogger.log('dl',
@@ -75,7 +92,15 @@ class Downloader {
               continue outer;
             }
             // 416 = 断点已到文件末尾（内容完整）
-            if (resp.statusCode == 416) return target;
+            // 但只有手里已有非空文件时才能认定"完整"，否则是拿不到数据，
+            // 直接返回会得到一个 0 字节文件（相册里出现空图）。
+            if (resp.statusCode == 416) {
+              if (await target.exists() && await target.length() > 2048) {
+                return target;
+              }
+              lastError = HttpException('HTTP 416 且本地无数据');
+              continue outer;
+            }
           if (resp.statusCode != 200 && resp.statusCode != 206) {
             throw HttpException('下载失败 HTTP ${resp.statusCode}');
           }
@@ -97,6 +122,18 @@ class Downloader {
           await sink.flush();
           await sink.close();
           sink = null;
+          // 兜底校验：CDN 用空/极小文件（错误页、占位图、网关 200 空响应）
+          // 冒充成功。低于 2KB 一律视为该候选源失败，换下一个。
+          final written = await target.length();
+          if (written < 2048) {
+            AppLogger.log('dl',
+                '候选#${urls.indexOf(url)} 响应过小($written B)（换候选源）: $url');
+            lastError = HttpException('响应过小: $written B');
+            try {
+              await target.delete();
+            } catch (_) {}
+            continue outer;
+          }
           final idx = urls.indexOf(url);
           lastSourceUrl = url;
           AppLogger.log('dl',
