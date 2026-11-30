@@ -16,6 +16,35 @@ import '../widgets/douyin_login_dialog.dart';
 ///
 /// 2026-11-12：抖音作者主页结果可达数百项媒体，网格改用 CustomScrollView +
 /// SliverGrid 惰性构建；AppBar 提供"全选/清空"；notice（登录后抓全部）入口。
+
+/// 微博图片档位判据：这条地址是不是"带烧录水印"的高清档。
+///
+/// 实测（2026-11-30）：/oslarge/ 与 /osj1080/ 是微博无水印旁路管线，
+/// 文件本身干净；/large/ /original/ /woriginal/ /mw2000/ /mw1024/ /mw690/
+/// /orj1080/ 全部带「微博 logo + @昵称」烧录水印。
+/// 只有后者需要交给 native 去水印，前者多跑一次 Vision OCR 纯属浪费
+/// （大图要几秒）且有误伤风险。
+bool isWatermarkedWeiboSource(String? url) {
+  if (url == null || url.isEmpty) return false;
+  final uri = Uri.tryParse(url);
+  if (uri == null || uri.pathSegments.isEmpty) return false;
+  final tier = uri.pathSegments.first;
+  const watermarked = {
+    'large',
+    'original',
+    'woriginal',
+    'mw2000',
+    'mw1024',
+    'mw690',
+    'mw600',
+    'orj1080',
+    'orj480',
+    'orj360',
+    'bmiddle',
+  };
+  return watermarked.contains(tier);
+}
+
 class ResultScreen extends StatefulWidget {
   final ParseResult result;
   const ResultScreen({super.key, required this.result});
@@ -54,8 +83,10 @@ class _ResultScreenState extends State<ResultScreen> {
 
   Future<void> _mergeLiveItem(int index) async {
     final item = widget.result.items[index];
-    // 微博实况图：静态帧同样走 native 去水印（高画质无水印）
-    final stripWatermark = widget.result.platform == ParsePlatform.weibo;
+    // 微博：只有真正落在带水印档（large/original/mw*/orj*/woriginal）的图
+    // 才需要 native 去水印；os*（oslarge/osj1080）本身无水印，处理只会白跑一次
+    // Vision OCR（大图几秒钟）并可能误伤画面。
+    final isWeibo = widget.result.platform == ParsePlatform.weibo;
     if (!mounted) return;
     setState(() => _downloading[index] = 0);
     try {
@@ -74,16 +105,21 @@ class _ResultScreenState extends State<ResultScreen> {
       String? imagePath;
       if (item.url.isNotEmpty) {
         try {
-          imagePath = (await Downloader.download(
-                  ParsedMediaItem(kind: MediaKind.image, url: item.url)))
+          imagePath = (await Downloader.download(ParsedMediaItem(
+                  kind: MediaKind.image,
+                  url: item.url,
+                  ext: item.ext,
+                  fallbackUrls: item.fallbackUrls)))
               .path;
         } catch (_) {/* 交给原生从视频抽帧 */}
       }
+      final removeWatermark =
+          isWeibo && isWatermarkedWeiboSource(Downloader.lastSourceUrl);
       _showStatus('正在合成实况…');
       final mode = await SaverChannel.saveLivePhoto(
         imagePath: imagePath,
         videoPath: videoFile.path,
-        removeWatermark: stripWatermark,
+        removeWatermark: removeWatermark,
       );
       _showStatus(switch (mode) {
         'live' => '已合成为实况照片 ✅',
@@ -152,11 +188,11 @@ class _ResultScreenState extends State<ResultScreen> {
 
   Future<void> _saveItem(int index) async {
     final item = widget.result.items[index];
-    // 2026-11-09 高画质无水印方案：
-    //   微博 = 下载 large 全分辨率原图 + native 精准去水印（stripWatermark），
-    //         检测不到水印则原样保存，兼顾"高画质 + 无水印"；
-    //   小红书/抖音 = 直接爬取无水印原始文件，零二次处理。
-    final stripWatermark = widget.result.platform == ParsePlatform.weibo;
+    // 2026-11-30 v11：微博取图默认走 os 无水印旁路管线（保存即无水印），
+    // 只有当候选链一路回退到 large/original/mw*/orj* 这些"带烧录水印"的档位时，
+    // 才把图交给 native 去水印修补 —— 判断依据是真实下载源，不是平台名。
+    //   小红书/抖音/B 站 = 直接爬无水印原文件，零二次处理。
+    final isWeibo = widget.result.platform == ParsePlatform.weibo;
     if (!mounted) return;
     setState(() => _downloading[index] = 0);
     try {
@@ -183,10 +219,14 @@ class _ResultScreenState extends State<ResultScreen> {
         var savedVideo = false;
         if (item.url.isNotEmpty) {
           try {
-            final img = await Downloader.download(
-                ParsedMediaItem(kind: MediaKind.image, url: item.url));
+            final img = await Downloader.download(ParsedMediaItem(
+                kind: MediaKind.image,
+                url: item.url,
+                ext: item.ext,
+                fallbackUrls: item.fallbackUrls));
             await SaverChannel.saveImage(img.path,
-                removeWatermark: stripWatermark);
+                removeWatermark: isWeibo &&
+                    isWatermarkedWeiboSource(Downloader.lastSourceUrl));
             savedImage = true;
           } catch (_) {/* 静态帧拿不到就只存视频 */}
         }
@@ -216,11 +256,15 @@ class _ResultScreenState extends State<ResultScreen> {
           status = '视频已保存到相册 ✅';
         }
       } else {
+        final removeWatermark =
+            isWeibo && isWatermarkedWeiboSource(Downloader.lastSourceUrl);
         await SaverChannel.saveImage(file.path,
-            removeWatermark: stripWatermark);
-        status = stripWatermark
-            ? '图片已保存到相册 ✅（高画质原图 + 去水印）'
-            : '图片已保存到相册 ✅（原始文件，未做任何处理）';
+            removeWatermark: removeWatermark);
+        status = removeWatermark
+            ? '图片已保存到相册 ✅（原图 + 本地去水印）'
+            : isWeibo
+                ? '图片已保存到相册 ✅（微博无水印原文件）'
+                : '图片已保存到相册 ✅（原始文件，未做任何处理）';
       }
       _showStatus(status);
     } catch (e) {
